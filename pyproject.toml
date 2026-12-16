@@ -10,6 +10,7 @@ dependencies = [
     "torch>=2.9.0",
     "transformers>=4.57.1",
     "datasets>=3.6.0",
+    "swanlab>=0.10.7",
 ]
 
 
