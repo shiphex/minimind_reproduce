@@ -23,3 +23,23 @@
   - 在 `CLAUDE.md` 中新增“测试规范”章节，明确测试目录分层、命名规则、文件头说明要求和维护约定。
 - 说明：
   - 当前测试体系继续采用“可直接运行的独立脚本 + assert”方案，不引入完整 `pytest` 迁移。
+
+## 2026-12-17 添加学习用小样本数据集与忽略规则
+
+- 完成时间：2026-12-17
+- 完成内容：
+  - 在 `test/test_for_study/` 下添加 `pretrain.jsonl` 和 `sft.jsonl`，各含 10 条数据，分别使用 `text` 和 `conversations` 格式。
+  - 在 `.gitignore` 中忽略根目录 `/out/` 和所有 `*.jsonl` 文件，包括上述本地测试数据集。
+- 验证：两个文件均通过逐行 JSON 解析、条数和字段检查；Git 忽略规则生效。
+
+## 2026-12-17 修复学习脚本直接运行时的数据集导入
+
+- 完成时间：2026-12-17
+- 完成内容：在 `test/test_for_study/test_load_dataset.py` 中根据脚本位置将项目根目录加入 `sys.path`，修复直接运行时的 `ModuleNotFoundError: No module named 'dataset'`，并补充测试说明。
+- 验证：执行 `uv run test\test_for_study\test_load_dataset.py` 成功，输出 `./model`。
+
+## 2026-12-21 同步全量微调脚本依赖
+
+- 完成时间：2026-12-21
+- 完成内容：检查 `trainer/trainer_full_sft.py` 及其本地模块的导入，执行 `uv sync --locked` 同步仓库 `.venv`；所需第三方库已在 `pyproject.toml` 和 `uv.lock` 中声明，无需新增依赖。
+- 验证：使用 `.venv/Scripts/python.exe` 成功导入训练脚本以及 `torch`、`numpy`、`transformers`、`datasets`、`swanlab`。
