@@ -155,7 +155,7 @@ if __name__ == '__name__':
                           tokenizer = tokenizer, 
                           max_length = args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    scaler = torch.cuda.amp.GradScaler(eable = (args.dtype == 'float16'))
+    scaler = torch.cuda.amp.GradScaler(enabled = (args.dtype == 'float16'))
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
     
     # 6.从 ckp 恢复状态
