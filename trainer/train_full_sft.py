@@ -4,7 +4,7 @@
 import os
 import argparse
 import time
-from trainer.trainer_utils_copy import init_distributed_mode, setup_seed, lm_checkpoint, is_main_process, resolve_dtype, init_model, Logger, SkipBatchSampler, get_lr
+from trainer.train_utils_copy import init_distributed_mode, setup_seed, lm_checkpoint, is_main_process, resolve_dtype, init_model, Logger, SkipBatchSampler, get_lr
 import torch
 import torch.distributed as dist
 from torch import optim, nn
