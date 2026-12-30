@@ -3,10 +3,12 @@
 """
 import os
 import sys
-from pathlib import Path
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+import ast
+import operator
 import random
+import re
 import math
 import numpy as np
 import torch
@@ -16,37 +18,7 @@ from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_minimind import MiniMindForCausalLM
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL_DIR = PROJECT_ROOT / 'model'
-DEFAULT_OUT_DIR = PROJECT_ROOT / 'out'
-DEFAULT_CHECKPOINT_DIR = PROJECT_ROOT / 'checkpoints'
-REQUIRED_TOKENIZER_FILES = ('tokenizer.json', 'tokenizer_config.json')
-
-
-def resolve_project_path(path_value, default_path):
-    path = default_path if path_value is None else Path(path_value)
-    if not path.is_absolute():
-        path = (PROJECT_ROOT / path).resolve()
-    return path
-
-
-def validate_local_tokenizer_dir(tokenizer_path):
-    tokenizer_path = Path(tokenizer_path)
-    if not tokenizer_path.exists():
-        raise FileNotFoundError(
-            f'Local tokenizer directory not found: {tokenizer_path}. '
-            "This project expects a local tokenizer under the repo 'model' directory."
-        )
-    if not tokenizer_path.is_dir():
-        raise NotADirectoryError(f'Tokenizer path is not a directory: {tokenizer_path}')
-
-    missing_files = [name for name in REQUIRED_TOKENIZER_FILES if not (tokenizer_path / name).exists()]
-    if missing_files:
-        raise FileNotFoundError(
-            f'Missing tokenizer files in {tokenizer_path}: {", ".join(missing_files)}. '
-            "When the local path is invalid, transformers may try to treat it like a Hugging Face repo id."
-        )
-
+# ======== 模型参数量 ========
 def get_model_params(model, config):
     total = sum(p.numel() for p in model.parameters()) / 1e6
     n_routed = getattr(config, 'n_routed_experts', getattr(config, 'num_experts', 0))
@@ -60,19 +32,38 @@ def get_model_params(model, config):
     else: Logger(f'Model Params: {total:.2f}M')
 
 
+# ======== 主进程判断 ========
 def is_main_process():
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+# ======== 日志 ========
 def Logger(content):
     if is_main_process():
         print(content)
 
 
-def get_lr(current_step, total_steps, lr):
-    return lr*(0.1 + 0.45*(1 + math.cos(math.pi * current_step / total_steps)))
+# ======== 混合精度类型 ========
+def resolve_dtype(dtype, device):
+    if dtype != "bfloat16" or not torch.cuda.is_available() or torch.device(device).type != "cuda":
+        return dtype
+    if torch.cuda.is_bf16_supported(including_emulation=False):
+        return dtype
+    Logger(f"{torch.cuda.get_device_name(device)} 不原生支持 bfloat16，已回退为 float16")
+    return "float16"
 
 
+# ======== 学习率 ========
+def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
+    warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
+    # Training loops pass one-based steps; step 0 is before the first update.
+    if warmup > 0 and current_step <= warmup:
+        return lr * current_step / warmup
+    angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
+    return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
+
+
+# ======== 分布式初始化 ========
 def init_distributed_mode():
     if int(os.environ.get("RANK", -1)) == -1:
         return 0  # 非DDP模式
@@ -83,6 +74,7 @@ def init_distributed_mode():
     return local_rank
 
 
+# ======== 随机种子 ========
 def setup_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
@@ -92,21 +84,17 @@ def setup_seed(seed: int):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir=DEFAULT_CHECKPOINT_DIR, **kwargs):
-    save_dir = resolve_project_path(save_dir, DEFAULT_CHECKPOINT_DIR)
-    save_dir.mkdir(parents=True, exist_ok=True)
+
+# ======== 断点保存与续训 ========
+def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+    os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
-    ckp_path = save_dir / f'{weight}_{lm_config.hidden_size}{moe_path}.pth'
-    resume_path = save_dir / f'{weight}_{lm_config.hidden_size}{moe_path}_resume.pth'
+    resume_path = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}_resume.pth'
 
     if model is not None:
         raw_model = model.module if isinstance(model, DistributedDataParallel) else model
         raw_model = getattr(raw_model, '_orig_mod', raw_model)
-        state_dict = raw_model.state_dict()
-        state_dict = {k: v.half().cpu() for k, v in state_dict.items()}
-        ckp_tmp = Path(f'{ckp_path}.tmp')
-        torch.save(state_dict, ckp_tmp)
-        os.replace(ckp_tmp, ckp_path)
+        state_dict = {k: v.cpu() for k, v in raw_model.state_dict().items()}
         wandb_id = None
         if wandb:
             if hasattr(wandb, 'get_run'):
@@ -132,13 +120,13 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
                 else:
                     resume_data[key] = value
 
-        resume_tmp = Path(f'{resume_path}.tmp')
+        resume_tmp = resume_path + '.tmp'
         torch.save(resume_data, resume_tmp)
         os.replace(resume_tmp, resume_path)
         del state_dict, resume_data
         torch.cuda.empty_cache()
     else:  # 加载模式
-        if resume_path.exists():
+        if os.path.exists(resume_path):
             ckp_data = torch.load(resume_path, map_location='cpu')
             saved_ws = ckp_data.get('world_size', 1)
             current_ws = dist.get_world_size() if dist.is_initialized() else 1
@@ -149,24 +137,24 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
         return None
 
 
-def init_model(lm_config, from_weight='pretrain', tokenizer_path=DEFAULT_MODEL_DIR, save_dir=DEFAULT_OUT_DIR, device='cuda'):
-    tokenizer_path = resolve_project_path(tokenizer_path, DEFAULT_MODEL_DIR)
-    save_dir = resolve_project_path(save_dir, DEFAULT_OUT_DIR)
-    validate_local_tokenizer_dir(tokenizer_path)
-    tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path))
+# ======== 模型初始化 ========
+def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     model = MiniMindForCausalLM(lm_config)
 
     if from_weight!= 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
-        weight_path = save_dir / f'{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-        weights = torch.load(weight_path, map_location=device)
+        weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+        weights = torch.load(weight_path, map_location='cpu')
         model.load_state_dict(weights, strict=False)
+        del weights
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
     return model.to(device), tokenizer
 
 
+# ======== 跳过批次采样器 ========
 class SkipBatchSampler(Sampler):
     def __init__(self, sampler, batch_size, skip_batches=0):
         self.sampler = sampler
@@ -193,6 +181,7 @@ class SkipBatchSampler(Sampler):
         return max(0, total_batches - self.skip_batches)
 
 
+# ======== 奖励模型 ========
 class LMForRewardModel:
     def __init__(self, model_path, device="cuda", dtype=torch.float16):
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
@@ -211,3 +200,42 @@ class LMForRewardModel:
         ]
         score = self.model.get_score(self.tokenizer, eval_messages)
         return max(min(score, 3.0), -3.0)
+
+
+# ======== 数学表达式安全求值 ========
+def safe_math_eval(expression):
+    """对模型生成的数学表达式求值：支持 + - * / // % **、math 白名单函数与 pi/e/tau 常量。"""
+    def pow_guard(base, exp):  # 幂运算统一走这里，拦截 9**9**9 / 10**99999 这类把进程算死的输入
+        if abs(exp) > 1e4 or (abs(base) > 1 and abs(exp) * math.log10(abs(base)) > 100): raise ValueError('幂运算结果过大')
+        return base ** exp
+    def resolve(node):  # 同时兼容 sqrt(4) 与 math.sqrt(4) 两种写法
+        if isinstance(node, ast.Name): return node.id
+        if isinstance(node, ast.Attribute) and getattr(node.value, 'id', '') == 'math': return node.attr
+    def walk(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float): return node.value
+        name = resolve(node)
+        if name in consts: return consts[name]
+        if isinstance(node, ast.UnaryOp): return unary_ops[type(node.op)](walk(node.operand))
+        if isinstance(node, ast.BinOp): return bin_ops[type(node.op)](walk(node.left), walk(node.right))
+        if isinstance(node, ast.Call) and not node.keywords: return funcs[resolve(node.func)](*map(walk, node.args))
+        raise ValueError(f'不支持的表达式语法: {type(node).__name__}')
+    consts = {'pi': math.pi, 'e': math.e, 'tau': math.tau}
+    funcs = {'pow': pow_guard, **{n: getattr(math, n) for n in 'sqrt exp log log2 log10 sin cos tan asin acos atan atan2 sinh cosh tanh floor ceil trunc fabs fmod hypot gcd degrees radians'.split()}}
+    bin_ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: pow_guard}
+    unary_ops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+    chars = str.maketrans({'^': '**', '×': '*', '÷': '/', '−': '-', '²': '**2', '³': '**3', '（': '(', '）': ')'})
+    expr = str(expression).translate(chars).strip()
+    if not expr or len(expr) > 512: raise ValueError('表达式为空或过长')
+    try:
+        return walk(ast.parse(expr, mode='eval').body)
+    except (KeyError, SyntaxError, TypeError):
+        raise ValueError('不支持的表达式语法') from None
+
+
+# ======== 重复惩罚 ========
+def rep_penalty(text, n=3, cap=0.5):
+    cjk = ("\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+           "\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f")
+    toks = re.findall(rf"[{cjk}]|[^\W{cjk}]+|[^\w\s]", text.lower())
+    grams = [tuple(toks[i:i + n]) for i in range(len(toks) - n + 1)]
+    return min(cap, (len(grams) - len(set(grams))) * cap * 2 / len(grams)) if grams else 0.0

@@ -10,6 +10,7 @@ from torch.nn.parallel import DistributedDataParallel
 import numpy as np
 from transformers import AutoTokenizer, AutoModel
 from model.model_minimind import MiniMindForCausalLM
+from torch.utils.data import Sampler
 
 
 def get_model_params(model, config):
@@ -89,7 +90,7 @@ def get_lr(current_step,
     warmup = max(1, total_steps * warmup_ratio) if warmup_ratio > 0 else 0
     if warmup > 0 and current_step <= warmup:
         return lr * current_step / warmup
-    angle = math.pi() * (current_step - warmup) / max(1, total_steps - warmup)
+    angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
     return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
 
 
