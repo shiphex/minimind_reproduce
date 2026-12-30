@@ -10,5 +10,5 @@ wheels/
 .venv
 
 # Training outputs and datasets
-/out/
+*.pth
 *.jsonl
