@@ -8,10 +8,6 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
 
 # ------------------------- minimind config ------------------------- #
-from typing import Any
-from transformers import PretrainedConfig
-
-
 # 模型配置类，继承自 Hugging Face 的 PretrainedConfig 类
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
@@ -57,6 +53,7 @@ class MiniMindConfig(PretrainedConfig):
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
         self.rms_norm_eps           = kwargs.get("rms_norm_eps", 1e-6)
         self.rope_theta             = kwargs.get("rope_theta", 1e6)
+        self.tie_word_embeddings    = kwargs.get("tie_word_embeddings", True)
         self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
 
         # 如果启用RoPE缩放，则配置相关参数
@@ -82,6 +79,7 @@ class MiniMindConfig(PretrainedConfig):
         self.moe_intermediate_size  = kwargs.get("moe_intermediate_size", self.intermediate_size)
         self.norm_topk_prob         = kwargs.get("norm_topk_prob", True)
         self.router_aux_loss_coef   = kwargs.get("router_aux_loss_coef", 5e-4)
+        '''
         # MoE for shared experts 配置参数：
             # num_routed_experts        路由选择的专家数量
             # num_shared_experts        共享专家的数量
@@ -93,6 +91,7 @@ class MiniMindConfig(PretrainedConfig):
         self.scoring_func = kwargs.get("scoring_func", "softmax")
         self.aux_loss_alpha = kwargs.get("aux_loss_alpha", float(0.1))
         self.seq_aux = kwargs.get("seq_aux", bool(True))
+        '''
 
 
 # --------------------------------- Function --------------------------------- #
@@ -109,12 +108,12 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     # _norm归一化层，使用RMSNorm进行归一化
-    def _norm(self, x):     # 对输入张量x平方，乘上：（其的平均值去倒数，再加eps，最后开放并取倒数）
+    def norm(self, x):     # 对输入张量x平方，乘上：（其的平均值去倒数，再加eps，最后开放并取倒数）
         return x*torch.rsqrt(x.pow(2).mean(-1, keepdim = True) + self.eps)
 
     # forward
     def forward(self, x):   
-        return self.weight * self._norm(x.float()).type_as(x)
+        return (self.weight * self.norm(x.float())).type_as(x)
 
 
 # 二、RoPE将位置编码转换为旋转矩阵
@@ -155,8 +154,8 @@ def precompute_freqs_cis(dim: int,                              # 位置编码�
                        / (2 * math.log(rope_base))
             
             # 4. 计算高频区和低频区的维度切分点
-            high = min(inv_dim(beta_slow), dim // 2 -1)
-            low = max(inv_dim(beta_fast), 0)
+            high = min(math.ceil(inv_dim(beta_slow)), dim // 2 -1)
+            low = max(math.floor(inv_dim(beta_fast)), 0)
 
             # 5.计算混合因子
             ramp = torch.clamp((torch.arange(dim//2, device = freqs.device).float() - low) \
@@ -165,7 +164,7 @@ def precompute_freqs_cis(dim: int,                              # 位置编码�
                                 1.0)
 
             # 6.频率融合公式，针对不同频率采用不同缩放方式
-            freqs = freqs*(1 - ramp * (1 + 1/factor))
+            freqs = freqs * (1 - ramp + ramp / factor)
 
     # 7.根据可能的序列最大长度，生成位置索引
     t = torch.arange(end, device = freqs.device)
@@ -176,10 +175,10 @@ def precompute_freqs_cis(dim: int,                              # 位置编码�
 
     # 9.计算对应的cos、sin，并引入注意力补偿系数
     # 拼接矩阵以适配rotate_half参数
-    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim = -1) * attn_factor
     freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim = -1) * attn_factor
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim = -1) * attn_factor
 
-    return freqs_sin, freqs_cos
+    return freqs_cos, freqs_sin
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids = None, unsqueeze_dim = 1):
@@ -209,8 +208,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids = None, unsqueeze_dim = 1)
     # 返回:
         # q_embed: 编码后的查询向量
         # k_embed: 编码后的键向量
-    q_embed = (q * cos.unsqueeze(unsqueeze_dim) + (rotate_half(q)) * sin.unsqueeze(unsqueeze_dim))
-    k_embed = (k * cos.unsqueeze(unsqueeze_dim) + (rotate_half(k)) * sin.unsqueeze(unsqueeze_dim))
+    q_embed = ((q * cos.unsqueeze(unsqueeze_dim) + (rotate_half(q)) * sin.unsqueeze(unsqueeze_dim))).to(q.dtype)
+    k_embed = ((k * cos.unsqueeze(unsqueeze_dim) + (rotate_half(k)) * sin.unsqueeze(unsqueeze_dim))).to(k.dtype)
 
     return q_embed, k_embed
 
@@ -242,11 +241,9 @@ class Attention(nn.Module):
         self.num_key_value_heads = config.num_attention_heads \
                                 if config.num_key_value_heads is None \
                                 else config.num_key_value_heads
-        assert config.num_attention_heads % self.num_key_value_heads == 0, \
-                f"num_attention_heads ({config.num_attention_heads}) must be divisible by num_key_value_heads ({self.num_key_value_heads})"
         self.n_local_heads = config.num_attention_heads
-        self.n_local_kv_heads = config.num_key_value_heads
-        self.n_rap = self.n_local_heads // self.n_local_kv_heads
+        self.n_local_kv_heads = self.num_key_value_heads
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads
 
         # 把 token 向量按注意力头切分/组合，实现多头注意力 + GQA 分组查询的核心投影逻辑
             # q_proj：把 token 映射成 “所有头的 Q 拼接”，一次性生成所有注意力头的 Q 向量的拼接结果
@@ -254,9 +251,10 @@ class Attention(nn.Module):
             # o_proj：把所有头的输出拼回 hidden_size，把多头信息融合成一个统一的 token 向量
                     # 模型主干维度不会被破坏，可继续流动到下一层
         self.head_dim = config.head_dim
+        self.is_causal = True
         self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
         
         self.q_norm = RMSNorm(self.head_dim, eps = config.rms_norm_eps)
@@ -326,8 +324,8 @@ class Attention(nn.Module):
                         # PyTorch 的批量矩阵乘法（bmm/matmul），天然支持前面的维度作为批量，只对最后两维做矩阵乘
                         # 只对最后两个维度做乘法，前面所有维度都当作批量并行处理
         xq, xk, xv = (xq.transpose(1, 2),   \
-                      repeat_kv(xk, self.n_rap).transpose(1, 2),    \
-                      repeat_kv(xv, self.n_rap).transpose(1, 2))
+                      repeat_kv(xk, self.n_rep).transpose(1, 2),    \
+                      repeat_kv(xv, self.n_rep).transpose(1, 2))
         
         # 满足条件就用 Flash Attention 加速计算注意力：
             # self.flash：      开启了 Flash Attention 优化
@@ -336,7 +334,7 @@ class Attention(nn.Module):
             # attention_mask：  没有给任何掩码，也就是全注意力
             # torch.all(attention_mask == 1)：所有位置都参与注意力计算，没有被 mask 掉的位置，全部位置都是可见的
         if self.flash and (seq_len > 1)     \
-                      and (past_key_value is None)    \
+                      and (not self.is_causal or past_key_value is None)    \
                       and (attention_mask is None or torch.all(attention_mask == 1)):
             # 训练 / 第一次编码（无缓存）→ 可以用 Flash Attention
             # 逐字生成（有 past_kv）→ 必须手动写注意力循环，不能用这个接口
@@ -346,30 +344,25 @@ class Attention(nn.Module):
                 # 一次性算完整个序列的注意力
             output = F.scaled_dot_product_attention(xq, xk, xv,     \
                                                     dropout_p = self.dropout if self.training else 0.0,     \
-                                                    is_causal = True)
+                                                    is_causal = self.is_causal)
         else:
             # 计算注意力分数
                 # scores 形状：[batch_size, num_heads, seq_len, seq_len_kv]
-            scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
             # 因果掩码：对分数进行mask掩码处理，只保留下三角(含对角线)部分
                 # 这时候的 scores 形状：[batch_size, num_heads, seq_len, seq_len_kv]，seq_len = 历史 KV 长度 + 本次新增长度
                 # scores 最后一维只取最后 seq_len 个位置
                 # 生成一个上三角矩阵，对角线以上为 -inf，对角线以下(含对角线)为 0
                 # 这样在计算注意力时，上三角部分(不含对角线)的分数会被忽略，防止看到未来信息，只保留下三角部分(含对角线)
-            scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len),     \
+            if self.is_causal: 
+                scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len),     \
                                                     float("-inf"),          \
                                                     device = scores.device).triu(1)
             # Padding Mask（填充掩码）：对 padding 位置乘上 -1e9 从而将其 mask 掉，防止它们参与注意力计算
                 # attention_mask 原来的形状 [batch_size, seq_len_kv]
                 # attention_mask 对齐广播到 scores 形状：[batch_size, num_heads, seq_len, seq_len_kv]
             if attention_mask is not None:
-                # attention_mask 长度对齐保护
-                if attention_mask.size(-1) < scores.size(-1):
-                    pad_len = scores.size(-1) - attention_mask.size(-1)
-                    attention_mask = nn.functional.pad(attention_mask, (0, pad_len), value=1)
-                elif attention_mask.size(-1) > scores.size(-1):
-                    attention_mask = attention_mask[..., -scores.size(-1):]
-                scores += (1 - attention_mask.unsqueeze(1).unsqueeze(2)) * -1e9
+                scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
             
             # softmax 归一化 → 加 dropout → 对 value 加权求和
                 # output 形状：[batch_size, num_heads, seq_len, head_dim]
@@ -397,23 +390,20 @@ class FeedForward(nn.Module):
         # 激活函数
         self.act_fn = ACT2FN[config.hidden_act]
 
-        # FFN 输出层 dropout
-        self.dropout = nn.Dropout(config.dropout)
+
 
     def forward(self, x):
-        return self.dropout(
-            self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-            )
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
 # MOE FFN
-class MoEFeedForward(nn.Module):
+class MOEFeedForward(nn.Module):
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.config = config
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias = False)
         # 设置专家网络列表
-        self.experts = nn.ModuleList([FeedForward(config, intermediate_size = config.intermediate_size) for _ in range(config.num_experts)])
+        self.experts = nn.ModuleList([FeedForward(config, intermediate_size = config.moe_intermediate_size) for _ in range(config.num_experts)])
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
@@ -428,7 +418,11 @@ class MoEFeedForward(nn.Module):
         topk_weight, topk_idx = torch.topk(scores, k = self.config.num_experts_per_tok, dim = -1, sorted = False)
         # 2. 对选出的 Top-K 专家的权重之和归一化
         if self.config.norm_topk_prob: 
-            topk_weight = topk_weight / (topk_weight.sum(dim = -1, keepdim = True) + 1e-20)
+            if self.config.num_experts_per_tok > 1: 
+                topk_weight = topk_weight / (topk_weight.sum(dim = -1, keepdim = True) + 1e-20)
+            else:
+                top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1), k=1, dim=-1, sorted=False)[0]
+                topk_weight = top1 - top1.detach() + 1.0 # k=1: 1.0 forward on purpose, gradient via straight-through
         # 3. 通过选中的专家网络进行FFN计算
         y = torch.zeros_like(x_flat)
         for i, expert in enumerate(self.experts):
@@ -447,7 +441,7 @@ class MoEFeedForward(nn.Module):
                     # *weight：             乘上路由分配的权重（MoE 加权融合）
                     # .to(y.dtype)：        统一数据类型，防止精度报错
                     # y.index_add_(0, token_idx, 结果)：    按 token 索引，原位累加到最终输出张量 y
-                y.index_add_(0, token_idx, weight * expert(x_flat[token_idx]).to(y.dtype))
+                y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
             # 若训练时出现该专家未激活情况的兼容（该专家全程没有任何 token 分配，且处于训练模式 self.training=True）
             elif self.training:
                 # 结果是 0，但计算图会挂上这个专家的参数
@@ -477,7 +471,7 @@ class MoEFeedForward(nn.Module):
 
         return y.view(batch_size, seq_len, hidden_dim)
 
-
+'''
 # MoE Gate
 # 只在使用共享专家网络时使用该模块
 class MoEGate(nn.Module):
@@ -552,10 +546,9 @@ class MoEGate(nn.Module):
             aux_loss = scores.new_zeros(1).squeeze() # 0
 
         return topk_idx, topk_weight, aux_loss
-
+'''        
         
-        
-
+'''
 # MoE FeedForward with shared experts
 # 只在使用共享专家网络时使用该模块
 class MoEFeedForward_shared_experts(nn.Module):
@@ -656,7 +649,7 @@ class MoEFeedForward_shared_experts(nn.Module):
                                       expert_out)
             
         return expert_cache
-
+'''
 
 # Transformer Block
 class MiniMindBlock(nn.Module):
@@ -665,7 +658,7 @@ class MiniMindBlock(nn.Module):
         self.self_attn = Attention(config)
         self.input_layernorm = RMSNorm(config.hidden_size, eps = config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps = config.rms_norm_eps)
-        self.mlp = FeedForward(config)  # if not config.use_moe else MoEFeedForward(config)
+        self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
     def forward(self, 
                 hidden_states, 
@@ -698,7 +691,7 @@ class MiniMindModel(nn.Module):
         self.num_hidden_layers = config.num_hidden_layers
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.dropout = nn.Dropout(config.dropout)
-        self.layers = nn.ModuleList([MiniMindBlock(layer_id, config) for layer_id in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([MiniMindBlock(layer_id, config) for layer_id in range(self.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps = config.rms_norm_eps)
         freqs_cos, freqs_sin = precompute_freqs_cis(dim = config.head_dim, 
                                                     end = config.max_position_embeddings, 
@@ -713,19 +706,22 @@ class MiniMindModel(nn.Module):
                 past_key_values = None,
                 use_cache = False, 
                 **kwargs):
-        batch_size, seq_lenth = input_ids.shape
+        batch_size, seq_length = input_ids.shape
         # 兼容处理：若传入缓存格式并非 layers 格式，则重置缓存
         if hasattr(past_key_values, 'layers'):
             past_key_values = None
         # 若传入缓存为空，缓存空间初始化为全 None
         past_key_values = past_key_values or [None] * len(self.layers)
         # 计算当前 token 的全局位置起点位置，即取第一层第一个张量的第 2 维长度，也就是已经生成的 token 数量
-        start_pos = (past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0)
-        # 获取input_ids[batch_size, seq_lenth]的嵌入表示，形状为[batch_size, seq_lenth, hidden_size]，再做 dropout 处理
+        start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+        # 获取input_ids[batch_size, seq_length]的嵌入表示，形状为[batch_size, seq_length, hidden_size]，再做 dropout 处理
         hidden_states = self.dropout(self.embed_tokens(input_ids))
         # 从历史长度接着切到当前段长度，把 RoPE 需要的 cos/sin 切片计算出来，并且按当前绝对位置对齐
-        position_embeddings = (self.freqs_cos[start_pos: start_pos + seq_lenth], 
-                               self.freqs_sin[start_pos: start_pos + seq_lenth])
+        if self.freqs_cos[0, 0] == 0:
+            freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
+            self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
+        position_embeddings = (self.freqs_cos[start_pos: start_pos + seq_length], 
+                               self.freqs_sin[start_pos: start_pos + seq_length])
         
         # 大模型逐层做前向传播 + KV 缓存推理：
             # 准备一个列表，用来收集每一层返回的新缓存
@@ -742,25 +738,26 @@ class MiniMindModel(nn.Module):
             # 把这一层算出来的缓存保存到 presents 列表里。 append()：列表（list）的方法：在列表的最后面，添加一个元素
             presents.append(present)
         hidden_states = self.norm(hidden_states)
-        # aux_loss = sum([layer_id.mlp.aux_loss for layer_id in self.layers if isinstance(layer_id.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
-        aux_loss = hidden_states.new_zeros(())
+        aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
         
         return hidden_states, presents, aux_loss
 
 
-
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = MiniMindConfig
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     def __init__(self, config: MiniMindConfig = None):
         self.config = config or MiniMindConfig()
-        super().__init__(config)
+        super().__init__(self.config)
         self.model = MiniMindModel(self.config)
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias = False)
         # 词嵌入层（embed_tokens）和语言模型输出层（lm_head）的权重绑定共享，不额外开辟参数
             # 大幅减少参数量：词表通常很大（几万～几十万），绑定能省掉一层全连接参数
             # 保持输入输出语义空间一致：让 “输入编码” 和 “输出解码” 在同一个向量空间。
             # 训练更稳定，收敛更快。
-        self.model.embed_tokens.weight = self.lm_head.weight
+        if self.config.tie_word_embeddings: 
+            self.model.embed_tokens.weight = self.lm_head.weight
+        self.post_init()
 
     def forward(self, 
                 input_ids,
@@ -778,7 +775,7 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                    **kwargs)
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         # 每个位置预测每个词的概率分数，logits.shape = [batch_size, seq_len, vocab_size]，vocab_size中储存了分数
-        logits = self.lm_head(hidden_states)[:, slice_indices, :]
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
         loss = None
 
         # 只有在传入标签时，才会计算训练损失。labels 就是“打开训练模式”的开关。
@@ -786,14 +783,48 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             # 计算下一个 token 预测的交叉熵损失
             # x 去掉最后一个位置的输出, y 去掉第一个位置的标签, .contiguous()让张量在内存里连续排布
             x, y = logits[..., :-1, : ].contiguous(), labels[..., 1:].contiguous()
-            loss = nn.functional.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index = -100)
+            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index = -100)
         
-        # MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+        return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+        ''' 非 MOE 模型使用
         output = CausalLMOutputWithPast(loss = loss,
                                         logits = logits,
                                         past_key_values = past_key_values,
                                         hidden_states = hidden_states)
         output.aux_loss = aux_loss
-
         return output
+        '''
 
+    @torch.inference_mode()
+    def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, **kwargs):
+        if do_sample and not 0 < temperature < math.inf: raise ValueError("Sampling temperature must be finite and positive")
+        input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
+        attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
+        past_key_values = kwargs.pop("past_key_values", None)
+        finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+        if streamer: streamer.put(input_ids.cpu())
+        for _ in range(max_new_tokens):
+            past_len = past_key_values[0][0].shape[1] if past_key_values else 0
+            outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache, **kwargs)
+            attention_mask = torch.cat([attention_mask, attention_mask.new_ones(attention_mask.shape[0], 1)], -1) if attention_mask is not None else None
+            logits = outputs.logits[:, -1] / temperature if do_sample else outputs.logits[:, -1]
+            if repetition_penalty != 1.0:
+                for i in range(input_ids.shape[0]):
+                    seen = torch.unique(input_ids[i]); score = logits[i, seen]; logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+            if do_sample and top_k > 0:
+                logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+            if do_sample and top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
+            next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
+            if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
+            input_ids = torch.cat([input_ids, next_token], dim=-1)
+            past_key_values = outputs.past_key_values if use_cache else None
+            if streamer: streamer.put(next_token.cpu())
+            if eos_token_id is not None:
+                finished |= next_token.squeeze(-1).eq(eos_token_id)
+                if finished.all(): break
+        if streamer: streamer.end()
+        if kwargs.get("return_kv"): return {'generated_ids': input_ids, 'past_kv': past_key_values}
+        return input_ids
