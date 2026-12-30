@@ -10,7 +10,7 @@
 测试步骤：
 1. 构造 Attention 模块与对应位置编码。
 2. 跑一轮完整输入，检查输出与缓存形状。
-3. 再跑一轮单 token 增量输入，检查缓存长度增长。
+3. 为新增 token 扩展 mask，再跑一轮增量输入，检查缓存长度增长。
 """
 from pathlib import Path
 import sys
@@ -53,18 +53,23 @@ def main():
     # 增量前向：只输入一个 token，验证缓存长度增加。
     next_hidden = torch.randn(2, 1, config.hidden_size)
     next_position_embeddings = build_position_embeddings(config, seq_len=1, start_pos=5)
+    # mask 必须覆盖历史 KV 与新增 token，长度由 5 扩展为 6。
+    next_attention_mask = torch.cat(
+        [attention_mask, attention_mask.new_ones((2, 1))], dim=-1
+    )
     with torch.no_grad():
         output2, past2 = attention(
             next_hidden,
             next_position_embeddings,
             past_key_value=past,
             use_cache=True,
-            attention_mask=attention_mask,
+            attention_mask=next_attention_mask,
         )
 
     assert output2.shape == (2, 1, config.hidden_size)
     assert past2[0].shape[1] == 6
     assert past2[1].shape[1] == 6
+    assert_all_finite(output2)
 
     print("test_attention: PASS")
 

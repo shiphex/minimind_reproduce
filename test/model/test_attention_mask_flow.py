@@ -1,17 +1,17 @@
 """
 测试目标：
-- 验证增量生成阶段 `attention_mask` 与注意力分数的长度可以对齐。
-- 覆盖 mask 偏短与偏长两种防御性分支。
+- 验证增量前向的 `attention_mask` 覆盖历史 KV 和新增 token。
+- 验证不可广播的偏短、偏长 mask 会报错，不再期待内部自动补齐或裁剪。
 
 预期结果：
-- 使用短 mask 和长 mask 时，前向都不应报错。
-- 两种场景下返回的 logits 形状正确，缓存长度都能正常增长。
+- 正确长度的 mask 能正常前向，缓存增长，且结果与全序列前向一致。
+- 长度为 7、12 的 mask 与长度为 8 的 KV 不匹配，均应抛出 RuntimeError。
 
 测试步骤：
 1. 构造一个小尺寸 MiniMind 模型。
 2. 先跑一轮完整输入，拿到历史缓存。
-3. 再分别传入短 mask 和长 mask 做单 token 增量前向。
-4. 检查 logits 与缓存长度。
+3. 扩展 mask 做增量前向，与完整输入的最后位置 logits 对比。
+4. 再分别传入短、长 mask，确认触发维度不匹配错误。
 """
 from pathlib import Path
 import sys
@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from test._shared import build_small_model
+from test._shared import build_small_model, assert_all_finite
 
 
 def main():
@@ -31,35 +31,58 @@ def main():
     model = build_small_model()
 
     input_ids = torch.randint(0, model.config.vocab_size, (1, 7))
-    attention_mask = torch.ones_like(input_ids)
+    # 保留被屏蔽的历史位置，验证扩展 mask 时没有丢失原来的屏蔽信息。
+    attention_mask = torch.tensor([[1, 1, 0, 1, 0, 1, 1]], dtype=torch.long)
 
     # 先建立一轮历史缓存，模拟真实生成链路。
     with torch.no_grad():
         out1 = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=True)
 
     next_ids = input_ids[:, -1:]
+    next_attention_mask = torch.cat(
+        [attention_mask, attention_mask.new_ones(next_ids.shape)], dim=-1
+    )
     short_mask = attention_mask
-    long_mask = torch.ones((1, 12), dtype=attention_mask.dtype)
+    long_mask = torch.cat(
+        [next_attention_mask, attention_mask.new_ones((1, 4))], dim=-1
+    )
 
-    # 分别验证 mask 偏短与偏长时都能被内部逻辑安全处理。
+    # 合法 mask：缓存路径应与使用相同 mask 的全序列路径得到相同结果。
     with torch.no_grad():
-        out_short = model(
+        out_next = model(
             input_ids=next_ids,
-            attention_mask=short_mask,
+            attention_mask=next_attention_mask,
             past_key_values=out1.past_key_values,
             use_cache=True,
         )
-        out_long = model(
-            input_ids=next_ids,
-            attention_mask=long_mask,
-            past_key_values=out1.past_key_values,
-            use_cache=True,
+        out_full = model(
+            input_ids=torch.cat([input_ids, next_ids], dim=-1),
+            attention_mask=next_attention_mask,
         )
 
-    assert out_short.logits.shape == (1, 1, model.config.vocab_size)
-    assert out_long.logits.shape == (1, 1, model.config.vocab_size)
-    assert out_short.past_key_values[0][0].shape[1] == 8
-    assert out_long.past_key_values[0][0].shape[1] == 8
+    assert out_next.logits.shape == (1, 1, model.config.vocab_size)
+    assert out_next.past_key_values[0][0].shape[1] == 8
+    assert out_next.past_key_values[0][1].shape[1] == 8
+    assert_all_finite(out_next.logits)
+    torch.testing.assert_close(
+        out_next.logits, out_full.logits[:, -1:, :], rtol=1e-4, atol=1e-5
+    )
+
+    # 非法 mask：当前实现不负责自动调整长度，必须暴露维度不匹配。
+    for mask_name, invalid_mask in (("偏短", short_mask), ("偏长", long_mask)):
+        try:
+            with torch.no_grad():
+                model(
+                    input_ids=next_ids,
+                    attention_mask=invalid_mask,
+                    past_key_values=out1.past_key_values,
+                    use_cache=True,
+                )
+        except RuntimeError as exc:
+            # 避免把其他无关的运行时异常误判为预期错误。
+            assert "must match" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"{mask_name} mask 应触发维度不匹配错误")
 
     print("test_attention_mask_flow: PASS")
 

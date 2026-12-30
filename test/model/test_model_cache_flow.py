@@ -10,7 +10,7 @@
 测试步骤：
 1. 构造一个小尺寸 MiniMind 模型。
 2. 先用完整输入做一次带 cache 的前向。
-3. 再只输入最后一个 token，并传入第一轮 cache。
+3. 扩展 attention mask，再只输入最后一个 token，并传入第一轮 cache。
 4. 检查缓存结构、长度增长和 logits 形状。
 """
 from pathlib import Path
@@ -47,10 +47,14 @@ def main():
 
     # 第二轮前向：只输入最后一个 token，验证缓存长度会增长 1。
     next_ids = input_ids[:, -1:]
+    # 历史 KV 长度为 7，新增一个 token 后需要长度为 8 的 mask。
+    next_attention_mask = torch.cat(
+        [attention_mask, attention_mask.new_ones(next_ids.shape)], dim=-1
+    )
     with torch.no_grad():
         out2 = model(
             input_ids=next_ids,
-            attention_mask=attention_mask,
+            attention_mask=next_attention_mask,
             past_key_values=out1.past_key_values,
             use_cache=True,
         )

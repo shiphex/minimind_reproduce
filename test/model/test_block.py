@@ -9,7 +9,7 @@
 测试步骤：
 1. 构造一个小尺寸 Block。
 2. 跑一轮完整输入，检查输出和缓存。
-3. 再跑一轮单 token 增量输入，检查缓存长度增长。
+3. 为新增 token 扩展 mask，再跑一轮增量输入，检查缓存长度增长。
 """
 from pathlib import Path
 import sys
@@ -52,18 +52,23 @@ def main():
     # 第二轮增量前向：验证缓存长度增加。
     next_hidden = torch.randn(2, 1, config.hidden_size)
     next_position_embeddings = build_position_embeddings(config, seq_len=1, start_pos=5)
+    # mask 覆盖历史 KV 与当前 token，而不只是本轮输入。
+    next_attention_mask = torch.cat(
+        [attention_mask, attention_mask.new_ones((2, 1))], dim=-1
+    )
     with torch.no_grad():
         output2, present2 = block(
             next_hidden,
             next_position_embeddings,
             past_key_value=present,
             use_cache=True,
-            attention_mask=attention_mask,
+            attention_mask=next_attention_mask,
         )
 
     assert output2.shape == (2, 1, config.hidden_size)
     assert present2[0].shape[1] == 6
     assert present2[1].shape[1] == 6
+    assert_all_finite(output2)
 
     print("test_block: PASS")
 
