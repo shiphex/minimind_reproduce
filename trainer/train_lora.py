@@ -10,7 +10,7 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_lora import save_lora, apply_lora
-from trainer.train_utils_copy import init_distributed_mode, setup_seed, lm_checkpoint, is_main_process, resolve_dtype, init_model, Logger, SkipBatchSampler, get_lr, apply_lora
+from trainer.trainer_utils_copy import init_distributed_mode, setup_seed, lm_checkpoint, is_main_process, resolve_dtype, init_model, Logger, SkipBatchSampler, get_lr, apply_lora
 
 
 def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
