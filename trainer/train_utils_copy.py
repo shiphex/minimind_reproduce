@@ -18,8 +18,8 @@ def get_model_params(model, config):
     计算训练的模型权重的参数量。
 
     Args:
-        model: 
-        config: 
+        model: 模型权重
+        config: 模型配置信息
 
     Returns:
         None
