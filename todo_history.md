@@ -43,3 +43,9 @@
 - 完成时间：2026-12-21
 - 完成内容：检查 `trainer/trainer_full_sft.py` 及其本地模块的导入，执行 `uv sync --locked` 同步仓库 `.venv`；所需第三方库已在 `pyproject.toml` 和 `uv.lock` 中声明，无需新增依赖。
 - 验证：使用 `.venv/Scripts/python.exe` 成功导入训练脚本以及 `torch`、`numpy`、`transformers`、`datasets`、`swanlab`。
+
+## 2026-12-29 整理 LoRA 模型笔记的源码引用与 Markdown 格式
+
+- 完成时间：2026-12-29
+- 完成内容：将 `00_Note/15_LoRA_model.md` 中依赖上游源码行号的引用改为操作名称和代码表达式，统一标题层级、分节、代码块、公式及列表格式，保留原有正文内容与未填写的小节。
+- 验证：确认源码行号引用已清除，3 张 Mermaid 图和原有 15 个公式保持不变；代码块配对、标题层级及空行检查通过。
